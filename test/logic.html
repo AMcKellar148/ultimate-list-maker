@@ -1,0 +1,473 @@
+<!DOCTYPE html>
+<html><head><meta charset="utf-8"><title>logic tests</title></head>
+<body>
+<pre id="out">running…</pre>
+
+<script src="../src/xlsx.js"></script>
+<script src="../src/store.js"></script>
+<script src="../src/ui.board.js"></script>
+<script>
+/* Neutralise the bits that need a real app shell. */
+persist = () => {};
+render = () => {};
+toast = () => ({ remove(){} });
+setSaveState = () => {};
+openPopupMenu = () => {};
+confirmDialog = async () => true;
+
+const results = [];
+const pending = [];
+let registered = 0;
+let failures = 0;
+
+function check(name, fn) {
+  registered++;
+  try {
+    const r = fn();
+    if (r instanceof Promise) {
+      // Async checks must be waited on explicitly. Sleeping a fixed time and
+      // hoping once dropped a test from the report while still saying "all
+      // passed" — a missing test is worse than a failing one.
+      const p = r.then(
+        () => results.push(`PASS  ${name}`),
+        e => { failures++; results.push(`FAIL  ${name}\n        ${e && e.message || e}`); });
+      pending.push(p);
+      return p;
+    }
+    results.push(`PASS  ${name}`);
+  } catch (e) {
+    failures++;
+    results.push(`FAIL  ${name}\n        ${e && e.stack || e}`);
+  }
+}
+function eq(actual, expected, what = '') {
+  const a = JSON.stringify(actual), b = JSON.stringify(expected);
+  if (a !== b) throw new Error(`${what}\n        expected ${b}\n        got      ${a}`);
+}
+function ok(cond, what) { if (!cond) throw new Error(what || 'expected truthy'); }
+
+/* ---------------- delimited text ---------------- */
+
+check('CSV: quotes, embedded commas and newlines', () => {
+  const rows = parseDelimited('Name,Role\n"Smith, Jo",Lead\n"He said ""hi""","multi\nline"');
+  eq(rows, [['Name','Role'], ['Smith, Jo','Lead'], ['He said "hi"','multi\nline']]);
+});
+
+check('CSV: BOM is stripped and CRLF handled', () => {
+  const rows = parseDelimited('﻿a,b\r\n1,2\r\n');
+  eq(rows, [['a','b'], ['1','2']]);
+});
+
+check('TSV is auto-detected over commas', () => {
+  const rows = parseDelimited('Name\tCity\nJo\tHalifax, NS');
+  eq(rows, [['Name','City'], ['Jo','Halifax, NS']]);
+});
+
+check('ragged rows are padded to a rectangle', () => {
+  const rows = parseDelimited('a,b,c\n1\n2,3');
+  eq(rows, [['a','b','c'], ['1','',''], ['2','3','']]);
+});
+
+/* ---------------- column refs ---------------- */
+
+check('column letters round-trip', () => {
+  eq(colToIndex('A'), 0);
+  eq(colToIndex('Z'), 25);
+  eq(colToIndex('AA'), 26);
+  eq(colToIndex('BC5'), 54);
+  for (const i of [0, 25, 26, 51, 52, 701, 702, 16383]) eq(colToIndex(indexToCol(i)), i, 'index ' + i);
+});
+
+/* ---------------- dates ---------------- */
+
+check('Excel serial dates convert correctly', () => {
+  eq(fmtDate(serialToDate(1)), '1900-01-01');
+  eq(fmtDate(serialToDate(45000)), '2023-03-15');
+  eq(fmtDate(serialToDate(44927)), '2023-01-01');
+  eq(fmtDate(serialToDate(45658)), '2025-01-01');
+});
+
+check('Excel’s phantom 1900 leap day does not shift later dates', () => {
+  eq(fmtDate(serialToDate(59)), '1900-02-28');   // last real day before the phantom
+  eq(fmtDate(serialToDate(61)), '1900-03-01');   // first day after it
+  eq(fmtDate(serialToDate(367)), '1901-01-01');
+});
+
+check('serial dates keep their time of day', () => {
+  eq(fmtDate(serialToDate(45000.5)), '2023-03-15 12:00');
+});
+
+check('date format sniffing ignores quoted literals', () => {
+  ok(looksLikeDateFormat('yyyy-mm-dd'), 'iso');
+  ok(looksLikeDateFormat('d mmm yyyy'), 'long');
+  ok(!looksLikeDateFormat('0.00'), 'plain number');
+  ok(!looksLikeDateFormat('#,##0'), 'thousands');
+  ok(!looksLikeDateFormat('"days"0'), 'quoted literal must not count');
+  ok(!looksLikeDateFormat('[$-409]General'), 'general');
+});
+
+/* ---------------- xlsx round trip ---------------- */
+
+const SHEET = [
+  ['Name', 'Dept', 'Years', 'Note'],
+  ['Ada Lovelace', 'Engineering', 36, 'Comma, inside'],
+  ['Grace "Amazing" Hopper', 'Ops', 45, 'Quotes & <angles>'],
+  ['Kathleen Booth', '', 0, ''],
+];
+
+check('xlsx: written file reads back identically', async () => {
+  const blob = toXlsx([{ name: 'People', rows: SHEET }]);
+  const sheets = await readWorkbook(await blob.arrayBuffer());
+  eq(sheets.length, 1);
+  eq(sheets[0].name, 'People');
+  eq(sheets[0].rows, SHEET.map(r => r.map(String)));
+});
+
+check('xlsx: multiple sheets and unsafe names survive', async () => {
+  const blob = toXlsx([
+    { name: 'Team A', rows: [['x'], ['1']] },
+    { name: 'Bad/Name*[here]:that is far too long to fit', rows: [['y'], ['2']] },
+  ]);
+  const sheets = await readWorkbook(await blob.arrayBuffer());
+  eq(sheets.length, 2);
+  eq(sheets[0].name, 'Team A');
+  ok(sheets[1].name.length <= 31, 'sheet name clamped to 31 chars');
+  eq(sheets[1].rows, [['y'], ['2']]);
+});
+
+/* Rebuild the same package with DEFLATE entries so the inflate path — the one
+   real Excel files actually use — gets exercised too. */
+async function redeflate(arrayBuffer) {
+  const files = await unzip(arrayBuffer);
+  const enc = new TextEncoder();
+  const parts = [], central = [];
+  let offset = 0;
+
+  for (const [name, data] of files) {
+    const nameBytes = enc.encode(name);
+    const stream = new Blob([data]).stream().pipeThrough(new CompressionStream('deflate-raw'));
+    const comp = new Uint8Array(await new Response(stream).arrayBuffer());
+    const crc = crc32(data);
+
+    const local = new Uint8Array(30 + nameBytes.length);
+    const ldv = new DataView(local.buffer);
+    ldv.setUint32(0, 0x04034b50, true); ldv.setUint16(4, 20, true); ldv.setUint16(6, 0x0800, true);
+    ldv.setUint16(8, 8, true);                       // method: deflate
+    ldv.setUint32(14, crc, true); ldv.setUint32(18, comp.length, true); ldv.setUint32(22, data.length, true);
+    ldv.setUint16(26, nameBytes.length, true); local.set(nameBytes, 30);
+    parts.push(local, comp);
+
+    const cen = new Uint8Array(46 + nameBytes.length);
+    const cdv = new DataView(cen.buffer);
+    cdv.setUint32(0, 0x02014b50, true); cdv.setUint16(4, 20, true); cdv.setUint16(6, 20, true);
+    cdv.setUint16(8, 0x0800, true); cdv.setUint16(10, 8, true);
+    cdv.setUint32(16, crc, true); cdv.setUint32(20, comp.length, true); cdv.setUint32(24, data.length, true);
+    cdv.setUint16(28, nameBytes.length, true); cdv.setUint32(42, offset, true); cen.set(nameBytes, 46);
+    central.push(cen);
+    offset += local.length + comp.length;
+  }
+  const cdSize = central.reduce((n, c) => n + c.length, 0);
+  const end = new Uint8Array(22); const edv = new DataView(end.buffer);
+  edv.setUint32(0, 0x06054b50, true); edv.setUint16(8, central.length, true); edv.setUint16(10, central.length, true);
+  edv.setUint32(12, cdSize, true); edv.setUint32(16, offset, true);
+  return new Blob([...parts, ...central, end]).arrayBuffer();
+}
+
+check('xlsx: DEFLATE-compressed entries inflate correctly', async () => {
+  const stored = await toXlsx([{ name: 'People', rows: SHEET }]).arrayBuffer();
+  const deflated = await redeflate(stored);
+  ok(deflated.byteLength !== stored.byteLength, 'compression actually changed the bytes');
+  const sheets = await readWorkbook(deflated);
+  eq(sheets[0].rows, SHEET.map(r => r.map(String)));
+});
+
+check('xlsx: sparse rows land in the right columns', async () => {
+  // Only A1 and D3 are populated — everything else must come back blank.
+  const rows = [['A1','','',''], ['','','',''], ['','','','D3']];
+  const sheets = await readWorkbook(await toXlsx([{ name: 'S', rows }]).arrayBuffer());
+  eq(sheets[0].rows, rows);
+});
+
+/* ---------------- field helpers ---------------- */
+
+check('field keys are sanitised and de-duplicated', () => {
+  const taken = new Set();
+  eq(makeFieldKey('Full Name', taken), 'full_name');
+  eq(makeFieldKey('Full Name', taken), 'full_name_2');
+  eq(makeFieldKey('Full  Name!', taken), 'full_name_3');
+  eq(makeFieldKey('2024 Cohort', taken), 'f_2024_cohort');
+  eq(makeFieldKey('***', taken), 'field');
+});
+
+check('type inference', () => {
+  eq(inferType(['1', '2', '3']), 'number');
+  eq(inferType(['1,200', '3.5']), 'number');
+  eq(inferType(['2024-01-05', '2023-12-31']), 'date');
+  eq(inferType(['3/4/2024', '11/12/2023']), 'date');
+  eq(inferType(['Alpha', '12']), 'text');
+  eq(inferType([]), 'text');
+});
+
+check('blank values sort last regardless of direction', () => {
+  const vals = ['b', '', 'a'];
+  eq(vals.slice().sort((x, y) => compareValues(x, y, 'text')), ['a', 'b', '']);
+  eq(compareValues('', 'a', 'text') > 0, true);
+  eq(compareValues('a', '', 'text') < 0, true);
+});
+
+check('numeric comparison beats string comparison', () => {
+  ok(compareValues('9', '10', 'number') < 0, '9 < 10 numerically');
+  ok(compareValues('2024-02-01', '2024-10-01', 'date') < 0, 'dates order chronologically');
+});
+
+/* ---------------- store: assignment & ordering ---------------- */
+
+function seed(n = 6) {
+  State = blankState();
+  State.fields = [
+    { key: 'name', label: 'Name', type: 'text' },
+    { key: 'dept', label: 'Dept', type: 'text' },
+    { key: 'years', label: 'Years', type: 'number' },
+  ];
+  State.nameField = 'name';
+  State.lists = [
+    { id: 'L1', name: 'Alpha', color: 1, capacity: null, note: '', collapsed: false },
+    { id: 'L2', name: 'Beta', color: 2, capacity: null, note: '', collapsed: false },
+  ];
+  State.people = Array.from({ length: n }, (_, i) => ({
+    id: 'P' + i,
+    data: { name: 'Person ' + i, dept: i % 2 ? 'Ops' : 'Eng', years: String(i) },
+    list: null, pos: i, note: '',
+  }));
+  History = []; Future = [];
+}
+
+check('membersOf separates assigned from unassigned', () => {
+  seed();
+  eq(membersOf(null).length, 6);
+  State.people[0].list = 'L1';
+  eq(membersOf(null).length, 5);
+  eq(membersOf('L1').map(p => p.id), ['P0']);
+});
+
+check('moveMany appends to the end by default', () => {
+  seed();
+  moveMany(['P1', 'P3'], 'L1');
+  eq(membersOf('L1').map(p => p.id), ['P1', 'P3']);
+  moveMany(['P5'], 'L1');
+  eq(membersOf('L1').map(p => p.id), ['P1', 'P3', 'P5']);
+});
+
+check('moveMany inserts at an index and renumbers cleanly', () => {
+  seed();
+  moveMany(['P0', 'P1', 'P2'], 'L1');
+  moveMany(['P4'], 'L1', 1);
+  eq(membersOf('L1').map(p => p.id), ['P0', 'P4', 'P1', 'P2']);
+  eq(membersOf('L1').map(p => p.pos), [0, 1, 2, 3], 'positions stay contiguous integers');
+});
+
+check('reordering within the same column works', () => {
+  seed();
+  moveMany(['P0', 'P1', 'P2'], 'L1');
+  moveMany(['P2'], 'L1', 0);                       // drag the last card to the top
+  eq(membersOf('L1').map(p => p.id), ['P2', 'P0', 'P1']);
+  moveMany(['P2'], 'L1', 3);                       // and back to the bottom
+  eq(membersOf('L1').map(p => p.id), ['P0', 'P1', 'P2']);
+});
+
+check('moving out of a list returns people to unassigned', () => {
+  seed();
+  moveMany(['P0', 'P1'], 'L1');
+  moveMany(['P0'], null);
+  eq(membersOf('L1').map(p => p.id), ['P1']);
+  ok(membersOf(null).some(p => p.id === 'P0'), 'P0 is unassigned again');
+});
+
+/* ---------------- store: undo ---------------- */
+
+check('undo and redo restore assignments', () => {
+  seed();
+  moveMany(['P0'], 'L1');
+  eq(getPerson('P0').list, 'L1');
+  undo();
+  eq(getPerson('P0').list, null, 'undo puts them back');
+  redo();
+  eq(getPerson('P0').list, 'L1', 'redo re-applies');
+});
+
+check('a new action clears the redo stack', () => {
+  seed();
+  moveMany(['P0'], 'L1');
+  undo();
+  moveMany(['P1'], 'L2');
+  eq(Future.length, 0);
+});
+
+check('history is capped', () => {
+  seed();
+  for (let i = 0; i < MAX_HISTORY + 15; i++) moveMany(['P0'], i % 2 ? 'L1' : 'L2');
+  eq(History.length, MAX_HISTORY);
+});
+
+check('a no-op commit costs nothing, even at the history cap', () => {
+  seed();
+  for (let i = 0; i < MAX_HISTORY + 5; i++) moveMany(['P0'], i % 2 ? 'L1' : 'L2');
+  eq(History.length, MAX_HISTORY, 'precondition: history is full');
+  const oldest = History[0];
+
+  // A commit that reports "nothing changed" must leave history exactly as it was.
+  const r = commit(() => false);
+  eq(r, false);
+  eq(History.length, MAX_HISTORY, 'a no-op consumed an undo slot');
+  eq(History[0], oldest, 'a no-op discarded the oldest undo step');
+});
+
+check('a no-op commit does not clear the redo stack', () => {
+  seed();
+  moveMany(['P0'], 'L1');
+  undo();
+  eq(Future.length, 1, 'precondition: something to redo');
+  commit(() => false);
+  eq(Future.length, 1, 'a no-op threw away the redo step');
+  redo();
+  eq(getPerson('P0').list, 'L1');
+});
+
+/* ---------------- store: filtering ---------------- */
+
+check('search matches across every field', () => {
+  seed();
+  clearFilters();
+  Filters.q = 'ops';
+  eq(State.people.filter(matchesPerson).length, 3);
+  Filters.q = 'person 4';
+  eq(State.people.filter(matchesPerson).map(p => p.id), ['P4']);
+  clearFilters();
+});
+
+check('value filters, including the blank bucket', () => {
+  seed();
+  clearFilters();
+  State.people[0].data.dept = '';
+  Filters.fields.dept = { values: ['Ops'] };
+  eq(State.people.filter(matchesPerson).map(p => p.id), ['P1', 'P3', 'P5']);
+  Filters.fields.dept = { values: [BLANK] };
+  eq(State.people.filter(matchesPerson).map(p => p.id), ['P0']);
+  clearFilters();
+});
+
+check('numeric range filters', () => {
+  seed();
+  clearFilters();
+  Filters.fields.years = { min: '2', max: '4' };
+  eq(State.people.filter(matchesPerson).map(p => p.id), ['P2', 'P3', 'P4']);
+  clearFilters();
+});
+
+check('assignment filter', () => {
+  seed();
+  clearFilters();
+  moveMany(['P0', 'P1'], 'L1');
+  Filters.assign = 'unassigned';
+  eq(State.people.filter(matchesAssignment).length, 4);
+  Filters.assign = 'L1';
+  eq(State.people.filter(matchesAssignment).map(p => p.id), ['P0', 'P1']);
+  clearFilters();
+});
+
+check('filters combine (AND across fields)', () => {
+  seed();
+  clearFilters();
+  Filters.fields.dept = { values: ['Ops'] };
+  Filters.fields.years = { min: '3' };
+  eq(State.people.filter(matchesPerson).map(p => p.id), ['P3', 'P5']);
+  clearFilters();
+});
+
+check('the blank sentinel survives the distinctValues -> filter round trip', () => {
+  seed();
+  clearFilters();
+  State.people[0].data.dept = '';
+  // Whatever distinctValues labels the empty bucket must be exactly what
+  // matchesPerson accepts — these two used to disagree invisibly.
+  const bucket = distinctValues('dept').find(v => v.count === 1 && v.value !== 'Ops' && v.value !== 'Eng');
+  ok(bucket, 'an empty-value bucket exists');
+  eq(bucket.value, BLANK);
+  Filters.fields.dept = { values: [bucket.value] };
+  eq(State.people.filter(matchesPerson).map(p => p.id), ['P0']);
+  clearFilters();
+});
+
+check('distinctValues counts and orders by frequency', () => {
+  seed();
+  const vals = distinctValues('dept');
+  eq(vals.map(v => v.value).sort(), ['Eng', 'Ops']);
+  eq(vals.every(v => v.count === 3), true);
+});
+
+check('activeFilterCount tracks only meaningful filters', () => {
+  seed(); clearFilters();
+  eq(activeFilterCount(), 0);
+  Filters.fields.dept = { values: [] };
+  eq(activeFilterCount(), 0, 'an empty selection is not a filter');
+  Filters.fields.dept = { values: ['Ops'] };
+  Filters.assign = 'unassigned';
+  eq(activeFilterCount(), 2);
+  clearFilters();
+});
+
+/* ---------------- migrate ---------------- */
+
+check('migrate repairs a damaged / partial workspace', () => {
+  const out = migrate({
+    people: [{ data: { name: 'X' }, list: 'GONE' }, { id: 'P9', data: { name: 'Y' }, list: 'L1' }],
+    lists: [{ id: 'L1', name: 'Kept' }],
+    nameField: 'does_not_exist',
+    subField: 'also_missing',
+    tagFields: ['nope'],
+  });
+  eq(out.people[0].list, null, 'assignment to a missing list is dropped');
+  eq(out.people[1].list, 'L1', 'valid assignment survives');
+  ok(out.people[0].id, 'a missing id gets generated');
+  eq(out.nameField, out.fields[0].key, 'name field falls back to a real field');
+  eq(out.subField, null);
+  eq(out.tagFields, []);
+  eq(out.lists[0].color, 1, 'missing list colour defaults');
+});
+
+check('migrate tolerates completely empty input', () => {
+  const out = migrate({});
+  eq(out.people, []);
+  eq(out.lists, []);
+  ok(out.fields.length >= 1);
+});
+
+/* ---------------- stats ---------------- */
+
+check('stats counts assigned vs unassigned', () => {
+  seed();
+  moveMany(['P0', 'P1', 'P2'], 'L1');
+  eq(stats(), { total: 6, assigned: 3, unassigned: 3, lists: 2 });
+});
+
+/* ---------------- report ---------------- */
+
+Promise.resolve().then(async () => {
+  await Promise.all(pending);
+
+  // If a check never reported at all, say so loudly rather than quietly
+  // shrinking the total.
+  if (results.length !== registered) {
+    failures++;
+    results.push(`FAIL  harness\n        only ${results.length} of ${registered} checks reported back`);
+  }
+
+  const head = failures ? `${failures} FAILING` : `ALL ${results.length} TESTS PASSED`;
+  document.getElementById('out').textContent = `=== ${head} ===\n\n` + results.join('\n');
+  document.title = failures ? 'FAIL' : 'OK';
+}).catch(e => {
+  document.getElementById('out').textContent = '=== HARNESS ERROR ===\n\n' + (e && e.stack || e);
+  document.title = 'FAIL';
+});
+</script>
+</body></html>

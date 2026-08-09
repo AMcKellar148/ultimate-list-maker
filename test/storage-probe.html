@@ -1,0 +1,35 @@
+<!DOCTYPE html>
+<html><head><meta charset="utf-8"><title>storage probe</title></head>
+<body><pre id="out">…</pre>
+<script>
+const lines = [];
+lines.push('origin: ' + location.origin);
+lines.push('protocol: ' + location.protocol);
+
+try {
+  localStorage.setItem('probe.key', 'hello-' + Date.now());
+  const back = localStorage.getItem('probe.key');
+  lines.push('localStorage write+read: ' + (back && back.startsWith('hello-') ? 'OK' : 'MISMATCH (' + back + ')'));
+} catch (e) {
+  lines.push('localStorage: THREW ' + e.name + ' — ' + e.message);
+}
+
+// Persisting a payload of realistic size matters more than a single key.
+try {
+  const big = JSON.stringify({ people: Array.from({ length: 2000 }, (_, i) => ({ id: 'p' + i, data: { name: 'Person ' + i, dept: 'Operations', role: 'Volunteer', avail: 'Weekends' }, list: null, pos: i, note: '' })) });
+  localStorage.setItem('probe.big', big);
+  lines.push('2000-person payload: ' + Math.round(big.length / 1024) + ' KB — ' + (localStorage.getItem('probe.big').length === big.length ? 'OK' : 'TRUNCATED'));
+} catch (e) {
+  lines.push('2000-person payload: THREW ' + e.name);
+}
+
+try {
+  lines.push('DecompressionStream: ' + (typeof DecompressionStream !== 'undefined' ? 'available' : 'MISSING'));
+  lines.push('structuredClone: ' + (typeof structuredClone !== 'undefined' ? 'available' : 'missing'));
+  lines.push('replaceChildren: ' + (typeof Element.prototype.replaceChildren === 'function' ? 'available' : 'MISSING'));
+  lines.push('color-mix support: ' + (CSS.supports('color', 'color-mix(in srgb, red 50%, blue)') ? 'yes' : 'NO'));
+} catch (e) { lines.push('feature probe threw: ' + e.message); }
+
+document.getElementById('out').textContent = lines.join('\n');
+</script>
+</body></html>

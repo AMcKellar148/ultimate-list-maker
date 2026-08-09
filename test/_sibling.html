@@ -1,0 +1,7 @@
+<!DOCTYPE html><html><head><meta charset="utf-8"></head><body><pre id="out">…</pre>
+<script>
+localStorage.setItem('ulm.sibling.marker','written-by-sibling');
+document.getElementById('out').textContent =
+  'sibling wrote its marker; can it see the probe page marker? ' +
+  (localStorage.getItem('ulm.probe.marker') ?? '(not visible)');
+</script></body></html>

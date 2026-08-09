@@ -1,0 +1,95 @@
+<!DOCTYPE html>
+<html><head><meta charset="utf-8"><title>storage options probe</title></head>
+<body><pre id="out">…</pre>
+<script>
+const L = [];
+// Flush after every line, so if a later step hangs we still see the earlier ones.
+const say = (k, v) => {
+  L.push(k.padEnd(34) + v);
+  document.getElementById('out').textContent = L.join('\n');
+};
+
+(async () => {
+  say('location.origin', location.origin);
+  say('isSecureContext', String(window.isSecureContext));
+
+  /* --- what this file can see of a shared bucket --- */
+  // A sibling page wrote this key. If we can read it, all file:// pages
+  // share one storage bucket.
+  say('localStorage: sibling key', localStorage.getItem('ulm.sibling.marker') ?? '(not visible)');
+  localStorage.setItem('ulm.probe.marker', 'written-by-' + location.pathname.split('/').pop());
+
+  /* --- File System Access API --- */
+  say('showSaveFilePicker', typeof window.showSaveFilePicker);
+  say('showOpenFilePicker', typeof window.showOpenFilePicker);
+  say('showDirectoryPicker', typeof window.showDirectoryPicker);
+  say('FileSystemFileHandle', typeof window.FileSystemFileHandle);
+
+  // Without a user gesture this should reject; WHICH error tells us whether
+  // the API is merely gesture-gated or outright unavailable on file://.
+  if (typeof window.showSaveFilePicker === 'function') {
+    // Headless may hang on the picker instead of rejecting, so time-box it.
+    const timeout = new Promise(res => setTimeout(() => res('__timeout__'), 1500));
+    try {
+      const r = await Promise.race([window.showSaveFilePicker({ suggestedName: 'x.json' }), timeout]);
+      say('showSaveFilePicker call', r === '__timeout__' ? 'hung on the picker (so it is reachable)' : 'resolved');
+    } catch (e) {
+      say('showSaveFilePicker call', e.name + ': ' + e.message.slice(0, 90));
+    }
+  }
+
+  /* --- IndexedDB --- */
+  say('indexedDB', typeof indexedDB);
+  try {
+    const db = await new Promise((res, rej) => {
+      const r = indexedDB.open('ulm-probe', 1);
+      r.onupgradeneeded = () => r.result.createObjectStore('kv');
+      r.onsuccess = () => res(r.result);
+      r.onerror = () => rej(r.error);
+      r.onblocked = () => rej(new Error('blocked'));
+    });
+    await new Promise((res, rej) => {
+      const tx = db.transaction('kv', 'readwrite');
+      tx.objectStore('kv').put({ hello: 'world', when: Date.now() }, 'k');
+      tx.oncomplete = res; tx.onerror = () => rej(tx.error);
+    });
+    const back = await new Promise((res, rej) => {
+      const tx = db.transaction('kv', 'readonly');
+      const g = tx.objectStore('kv').get('k');
+      g.onsuccess = () => res(g.result); g.onerror = () => rej(g.error);
+    });
+    say('indexedDB write+read', back && back.hello === 'world' ? 'OK' : 'MISMATCH');
+    db.close();
+  } catch (e) {
+    say('indexedDB write+read', 'FAILED ' + e.name + ': ' + e.message);
+  }
+
+  /* --- quota & eviction --- */
+  try {
+    const est = await navigator.storage.estimate();
+    say('storage quota', Math.round((est.quota || 0) / 1048576) + ' MB');
+    say('storage used', Math.round((est.usage || 0) / 1024) + ' KB');
+  } catch (e) { say('storage.estimate', 'unavailable: ' + e.name); }
+
+  say('storage.persist', typeof navigator.storage?.persist);
+  try {
+    say('storage.persisted()', String(await navigator.storage.persisted()));
+  } catch (e) { say('storage.persisted()', 'threw ' + e.name); }
+
+  /* --- how much fits in localStorage --- */
+  try {
+    let kb = 0;
+    let blob = 'x'.repeat(256 * 1024);            // start at 256 KB, then double
+    for (let i = 0; i < 8; i++) {
+      try { localStorage.setItem('ulm.size.test', blob); kb = blob.length / 1024; }
+      catch { break; }
+      blob += blob;
+    }
+    localStorage.removeItem('ulm.size.test');
+    say('localStorage capacity', '>= ' + Math.round(kb) + ' KB');
+  } catch (e) { say('localStorage capacity', 'probe failed: ' + e.name); }
+
+  say('done', '');
+})();
+</script>
+</body></html>

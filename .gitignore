@@ -1,0 +1,18 @@
+# ---------------------------------------------------------------------------
+# Real roster data stays local. These files contain actual people's names and
+# details — they must never be committed to a public repository.
+# ---------------------------------------------------------------------------
+sample-data/
+test/load-real-data.mjs
+
+# Working screenshots produced by shot.mjs while developing. The two in docs/
+# are the only ones the README uses.
+shots/
+
+# Local tooling
+node_modules/
+*.log
+*.tmp
+Thumbs.db
+desktop.ini
+.DS_Store
