@@ -214,7 +214,7 @@ The single file is generated — **edit `src/`, never `dist/`**.
 .\build.ps1
 ```
 
-Concatenates `src/*` into `dist/UltimateListMaker.html` (~128 KB). Pure string
+Concatenates `src/*` into `dist/UltimateListMaker.html` (~195 KB). Pure string
 substitution into the `/*{{STYLES}}*/` and `/*{{SCRIPT}}*/` placeholders in
 `src/index.html`; no build tooling or dependencies.
 
@@ -245,14 +245,14 @@ Excel accepts and which avoids needing a deflate implementation.
 .\test.ps1
 ```
 
-36 unit tests in headless Chrome (`test/logic.html`) — spreadsheet parsing,
+38 unit tests in headless Chrome (`test/logic.html`) — spreadsheet parsing,
 date conversion, filtering, assignment ordering, undo, migration.
 
 ```powershell
 node test/integration.mjs
 ```
 
-22 end-to-end checks driving the **built** file over the DevTools protocol —
+120 end-to-end checks driving the **built** file over the DevTools protocol —
 rendering, a real `.xlsx` round trip through the import wizard, filters, the
 drawer, export, and the save/reload cycle. Fails on any console error.
 
